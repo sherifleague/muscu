@@ -2,8 +2,12 @@ package ch.muscu;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DatePickerDialog;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -12,6 +16,7 @@ import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -39,6 +44,7 @@ import java.util.Map;
  * Muscu : noter ses séries en 2 touches.
  * Écran 1 : liste des exercices avec la dernière perf.
  * Écran 2 : poids + reps pré-remplis avec la dernière fois, un gros bouton Enregistrer.
+ * Écran 3 : poids du corps du matin, avec graphique (pesées + moyenne 7 jours) et échelle de temps.
  */
 public class MainActivity extends Activity {
 
@@ -77,6 +83,21 @@ public class MainActivity extends Activity {
     TextView weightTv, repsTv, feedbackTv, setLabelTv, todayTv, prevTv;
     LinearLayout feedbackRow, historyBox;
 
+    // ===== Suivi du poids du corps =====
+    /** Une pesée par jour : d = début du jour, w = poids en kg. */
+    static class Weigh { long d; double w; }
+    final List<Weigh> weights = new ArrayList<>();
+    static final String[] RANGE_LABELS = {"7 j", "1 mois", "3 mois", "1 an", "Tout"};
+    static final int[] RANGE_DAYS = {7, 30, 90, 365, 0};
+    static final int RED = 0xFFE57373;
+    boolean inWeight;
+    double curBW;
+    int range = 1;
+    TextView bwTv, bwPrevTv, bwFeedbackTv, bwStatsTv;
+    Button bwSaveBtn;
+    LinearLayout bwRangeRow, bwHistory;
+    WeightChart chart;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -89,7 +110,7 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (current != null) showHome();
+        if (current != null || inWeight) showHome();
         else super.onBackPressed();
     }
 
@@ -132,6 +153,115 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {
         }
+        weights.clear();
+        try {
+            JSONArray c = new JSONArray(prefs.getString("weights", "[]"));
+            for (int i = 0; i < c.length(); i++) {
+                JSONObject o = c.getJSONObject(i);
+                Weigh x = new Weigh();
+                x.d = o.getLong("d");
+                x.w = o.getDouble("w");
+                weights.add(x);
+            }
+            sortWeights();
+        } catch (Exception ignored) {
+        }
+        range = prefs.getInt("range", 1);
+        if (range < 0 || range >= RANGE_DAYS.length) range = 1;
+    }
+
+    void saveWeights() {
+        try {
+            JSONArray c = new JSONArray();
+            for (Weigh x : weights) {
+                JSONObject o = new JSONObject();
+                o.put("d", x.d);
+                o.put("w", x.w);
+                c.put(o);
+            }
+            prefs.edit().putString("weights", c.toString()).putInt("range", range).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    void sortWeights() {
+        weights.sort((a, b) -> Long.compare(a.d, b.d));
+    }
+
+    Weigh weighOn(long day) {
+        for (Weigh x : weights) if (x.d == day) return x;
+        return null;
+    }
+
+    /** Dernière pesée strictement avant ce jour. */
+    Weigh weighBefore(long day) {
+        Weigh best = null;
+        for (Weigh x : weights) if (x.d < day) best = x;
+        return best;
+    }
+
+    /** Enregistre (ou remplace) la pesée d'un jour. */
+    void setWeigh(long day, double w) {
+        Weigh x = weighOn(day);
+        if (x == null) {
+            x = new Weigh();
+            x.d = day;
+            weights.add(x);
+        }
+        x.w = round2(w);
+        sortWeights();
+        saveWeights();
+    }
+
+    /** Moyenne glissante sur 7 jours (le jour + les 6 précédents) pour chaque pesée : lisse l'eau, le sel, etc. */
+    static double[] trend(List<Weigh> l) {
+        double[] t = new double[l.size()];
+        int start = 0;
+        double sum = 0;
+        for (int i = 0; i < l.size(); i++) {
+            sum += l.get(i).w;
+            while (daysBetween(l.get(start).d, l.get(i).d) > 6) sum -= l.get(start++).w;
+            t[i] = sum / (i - start + 1);
+        }
+        return t;
+    }
+
+    /** Pente en kg/semaine (régression linéaire) des pesées depuis ce jour. NaN si pas assez de données. */
+    static double slopePerWeek(List<Weigh> l, long fromDay) {
+        double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        long first = -1, last = -1;
+        for (Weigh x : l) {
+            if (x.d < fromDay) continue;
+            if (first < 0) first = x.d;
+            last = x.d;
+            double dx = daysBetween(fromDay, x.d);
+            n++;
+            sx += dx;
+            sy += x.w;
+            sxx += dx * dx;
+            sxy += dx * x.w;
+        }
+        if (n < 3 || daysBetween(first, last) < 6) return Double.NaN;
+        double den = n * sxx - sx * sx;
+        if (den == 0) return Double.NaN;
+        return (n * sxy - sx * sy) / den * 7;
+    }
+
+    static long daysBetween(long a, long b) {
+        return Math.round((dayStart(b) - dayStart(a)) / 86400000.0);
+    }
+
+    static long addDays(long day, int n) {
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(day);
+        c.add(Calendar.DAY_OF_YEAR, n);
+        return dayStart(c.getTimeInMillis());
+    }
+
+    static String fmtDelta(double d) {
+        d = round2(d);
+        if (Math.abs(d) < 0.05) return "stable";
+        return (d > 0 ? "+" : "−") + fmtNum(Math.round(Math.abs(d) * 10) / 10.0) + " kg";
     }
 
     void save() {
@@ -226,6 +356,8 @@ public class MainActivity extends Activity {
     void showHome() {
         current = null;
         lastSaved = null;
+        inWeight = false;
+        chart = null;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         ScrollView sv = new ScrollView(this);
@@ -238,6 +370,10 @@ public class MainActivity extends Activity {
         TextView sub = tv("Touche un exercice pour noter ta série.", 15, SUB, false);
         sub.setPadding(0, dp(4), 0, dp(18));
         root.addView(sub);
+
+        LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        wp.bottomMargin = dp(20);
+        root.addView(weightCard(), wp);
 
         for (Exercise e : exercises) {
             LinearLayout card = vbox();
@@ -290,6 +426,42 @@ public class MainActivity extends Activity {
         root.addView(tip);
 
         setContentView(sv);
+    }
+
+    /** Carte "Poids du corps" en haut de l'accueil. */
+    LinearLayout weightCard() {
+        LinearLayout card = vbox();
+        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        card.setBackground(ripple(bg(CARD, 16)));
+        card.addView(tv("⚖  Poids du corps", 20, TEXT, true));
+
+        long today = dayStart(System.currentTimeMillis());
+        Weigh t = weighOn(today);
+        Weigh last = weights.isEmpty() ? null : weights.get(weights.size() - 1);
+        TextView l1;
+        if (t != null) {
+            Weigh before = weighBefore(today);
+            l1 = tv("Ce matin : " + fmtNum(t.w) + " kg"
+                    + (before != null ? "  (" + fmtDelta(t.w - before.w) + ")" : ""), 16, ACCENT, true);
+        } else if (last != null) {
+            l1 = tv("Pas encore pesé aujourd'hui · dernière : " + fmtNum(last.w) + " kg (" + ago(last.d) + ")", 15, HINT, true);
+        } else {
+            l1 = tv("Note ton poids chaque matin pour suivre ta sèche.", 15, HINT, true);
+        }
+        l1.setPadding(0, dp(6), 0, 0);
+        card.addView(l1);
+
+        if (last != null) {
+            double[] tr = trend(weights);
+            double s = slopePerWeek(weights, addDays(today, -20));
+            String info = "Moyenne 7 j : " + fmtNum(Math.round(tr[tr.length - 1] * 10) / 10.0) + " kg";
+            if (!Double.isNaN(s)) info += " · " + fmtRate(s);
+            TextView l2 = tv(info, 15, SUB, false);
+            l2.setPadding(0, dp(4), 0, 0);
+            card.addView(l2);
+        }
+        card.setOnClickListener(v -> showWeight());
+        return card;
     }
 
     void manage(Exercise e) {
@@ -592,6 +764,436 @@ public class MainActivity extends Activity {
         TextView hint = tv("Appui long sur un jour pour le supprimer.", 12, SUB, false);
         hint.setPadding(0, dp(4), 0, 0);
         historyBox.addView(hint);
+    }
+
+    // ===================== Écran poids du corps =====================
+
+    void showWeight() {
+        current = null;
+        inWeight = true;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        LinearLayout root = vbox();
+        root.setPadding(dp(16), dp(12), dp(16), dp(32));
+        sv.addView(root);
+
+        TextView back = tv("←  Retour", 18, SUB, false);
+        back.setPadding(0, dp(10), dp(24), dp(14));
+        back.setOnClickListener(v -> showHome());
+        root.addView(back, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        root.addView(tv("Poids du corps", 26, TEXT, true));
+        bwPrevTv = tv("", 16, SUB, false);
+        bwPrevTv.setPadding(0, dp(6), 0, dp(14));
+        root.addView(bwPrevTv);
+
+        bwTv = valueTv();
+        root.addView(stepper("POIDS CE MATIN", bwTv,
+                v -> { curBW = Math.max(0, round2(curBW - 0.1)); refreshBW(); },
+                v -> { curBW = round2(curBW + 0.1); refreshBW(); }));
+        bwTv.setOnClickListener(v -> ask("Poids (kg)", fmtNum(curBW), IN_DEC, s -> {
+            double x = parse(s);
+            if (x > 0) { curBW = round2(x); refreshBW(); }
+        }));
+
+        bwSaveBtn = btn("", ACCENT, 20);
+        bwSaveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(MATCH, dp(76));
+        sp.topMargin = dp(4);
+        root.addView(bwSaveBtn, sp);
+        bwSaveBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            long today = dayStart(System.currentTimeMillis());
+            setWeigh(today, curBW);
+            Weigh before = weighBefore(today);
+            bwFeedbackTv.setText("✓ " + fmtNum(curBW) + " kg enregistré"
+                    + (before != null ? " · " + fmtDelta(curBW - before.w) + " depuis " + ago(before.d) : ""));
+            bwFeedbackTv.setVisibility(View.VISIBLE);
+            refreshWeightScreen(false);
+        });
+
+        bwFeedbackTv = tv("", 16, ACCENT, true);
+        bwFeedbackTv.setGravity(Gravity.CENTER_HORIZONTAL);
+        bwFeedbackTv.setPadding(0, dp(10), 0, 0);
+        bwFeedbackTv.setVisibility(View.GONE);
+        root.addView(bwFeedbackTv, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        TextView gTitle = tv("Évolution", 20, TEXT, true);
+        gTitle.setPadding(0, dp(26), 0, dp(10));
+        root.addView(gTitle);
+
+        bwRangeRow = new LinearLayout(this);
+        bwRangeRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < RANGE_LABELS.length; i++) {
+            final int idx = i;
+            Button b = btn(RANGE_LABELS[i], CARD2, 14);
+            b.setPadding(0, 0, 0, 0);
+            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            if (i > 0) bp.leftMargin = dp(6);
+            bwRangeRow.addView(b, bp);
+            b.setOnClickListener(v -> {
+                range = idx;
+                saveWeights();
+                refreshWeightScreen(false);
+            });
+        }
+        root.addView(bwRangeRow);
+
+        LinearLayout chartBox = vbox();
+        chartBox.setBackground(bg(CARD, 16));
+        chartBox.setPadding(dp(8), dp(8), dp(12), dp(8));
+        chart = new WeightChart();
+        chartBox.addView(chart, new LinearLayout.LayoutParams(MATCH, dp(270)));
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        cp.topMargin = dp(10);
+        root.addView(chartBox, cp);
+
+        TextView legend = tv("Points gris : tes pesées.  Trait vert : moyenne sur 7 jours, la vraie tendance "
+                + "(le poids du jour bouge avec l'eau, le sel, les glucides…). Glisse le doigt sur le graphique pour voir un jour.", 13, SUB, false);
+        legend.setPadding(0, dp(8), 0, 0);
+        root.addView(legend);
+
+        bwStatsTv = tv("", 16, TEXT, false);
+        bwStatsTv.setLineSpacing(dp(3), 1f);
+        bwStatsTv.setPadding(0, dp(14), 0, 0);
+        root.addView(bwStatsTv);
+
+        TextView hTitle = tv("Pesées", 20, TEXT, true);
+        hTitle.setPadding(0, dp(26), 0, dp(10));
+        root.addView(hTitle);
+        bwHistory = vbox();
+        root.addView(bwHistory);
+
+        Button addPast = btn("+ Ajouter une pesée d'un autre jour", CARD2, 15);
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(MATCH, dp(50));
+        pp.topMargin = dp(8);
+        root.addView(addPast, pp);
+        addPast.setOnClickListener(v -> {
+            Calendar c = Calendar.getInstance();
+            DatePickerDialog dpd = new DatePickerDialog(this, (view, y, m, d) -> {
+                Calendar k = Calendar.getInstance();
+                k.set(y, m, d, 12, 0, 0);
+                long day = dayStart(k.getTimeInMillis());
+                Weigh ex = weighOn(day);
+                ask("Poids du " + new SimpleDateFormat("d MMMM", Locale.FRENCH).format(new Date(day)) + " (kg)",
+                        fmtNum(ex != null ? ex.w : curBW), IN_DEC, s -> {
+                            double x = parse(s);
+                            if (x > 0) { setWeigh(day, x); refreshWeightScreen(false); }
+                        });
+            }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH));
+            dpd.getDatePicker().setMaxDate(System.currentTimeMillis());
+            dpd.show();
+        });
+
+        refreshWeightScreen(true);
+        setContentView(sv);
+    }
+
+    void refreshBW() {
+        bwTv.setText(fmtNum(curBW) + " kg");
+    }
+
+    void refreshWeightScreen(boolean prefill) {
+        long today = dayStart(System.currentTimeMillis());
+        Weigh t = weighOn(today);
+        Weigh before = weighBefore(today);
+
+        if (prefill) {
+            if (t != null) curBW = t.w;
+            else if (before != null) curBW = before.w;
+            else curBW = 75;
+        }
+        refreshBW();
+        bwSaveBtn.setText(t != null ? "✓  Corriger le poids de ce matin" : "✓  Enregistrer mon poids");
+        if (t != null) bwPrevTv.setText("Ce matin : " + fmtNum(t.w) + " kg"
+                + (before != null ? " · " + ago(before.d) + " : " + fmtNum(before.w) + " kg" : ""));
+        else if (before != null) bwPrevTv.setText("Dernière pesée (" + ago(before.d) + ") : " + fmtNum(before.w) + " kg");
+        else bwPrevTv.setText("Première pesée : le matin, au réveil, après les toilettes, avant de manger.");
+
+        for (int i = 0; i < bwRangeRow.getChildCount(); i++) {
+            bwRangeRow.getChildAt(i).setBackground(ripple(bg(i == range ? ACCENT : CARD2, 12)));
+        }
+
+        // Données de la période choisie
+        long from = RANGE_DAYS[range] > 0 ? addDays(today, -(RANGE_DAYS[range] - 1))
+                : (weights.isEmpty() ? today : weights.get(0).d);
+        double[] tr = trend(weights);
+        List<Weigh> pts = new ArrayList<>();
+        List<Double> trs = new ArrayList<>();
+        for (int i = 0; i < weights.size(); i++) {
+            if (weights.get(i).d >= from) {
+                pts.add(weights.get(i));
+                trs.add(tr[i]);
+            }
+        }
+        chart.setData(pts, trs, from, today);
+
+        // Stats
+        StringBuilder sb = new StringBuilder();
+        if (pts.size() >= 2) {
+            double a = trs.get(0), b = trs.get(trs.size() - 1);
+            sb.append("Sur la période : ").append(fmtDelta(b - a))
+                    .append("  (moyenne ").append(fmt1(a)).append(" → ").append(fmt1(b)).append(" kg)");
+            double s = slopePerWeek(weights, from);
+            if (!Double.isNaN(s)) {
+                sb.append("\nRythme : ").append(fmtRate(s));
+                double pct = s / b * 100;
+                if (Math.abs(pct) >= 0.05) sb.append("  (").append(pct > 0 ? "+" : "−")
+                        .append(fmtNum(Math.round(Math.abs(pct) * 10) / 10.0)).append(" % du poids)");
+            }
+            Weigh lo = pts.get(0), hi = pts.get(0);
+            for (Weigh x : pts) {
+                if (x.w < lo.w) lo = x;
+                if (x.w > hi.w) hi = x;
+            }
+            SimpleDateFormat df = new SimpleDateFormat("d MMM", Locale.FRENCH);
+            sb.append("\nPlus bas : ").append(fmtNum(lo.w)).append(" kg le ").append(df.format(new Date(lo.d)))
+                    .append(" · plus haut : ").append(fmtNum(hi.w)).append(" kg");
+            sb.append("\n").append(pts.size()).append(pts.size() > 1 ? " pesées" : " pesée").append(" sur la période");
+        } else if (!weights.isEmpty()) {
+            sb.append("Pèse-toi encore quelques jours pour voir ta tendance.");
+        }
+        bwStatsTv.setText(sb.toString());
+        bwStatsTv.setVisibility(sb.length() == 0 ? View.GONE : View.VISIBLE);
+
+        refreshWeightHistory();
+    }
+
+    void refreshWeightHistory() {
+        bwHistory.removeAllViews();
+        if (weights.isEmpty()) {
+            bwHistory.addView(tv("Aucune pesée pour l'instant.", 15, SUB, false));
+            return;
+        }
+        SimpleDateFormat df = new SimpleDateFormat("EEE d MMM yyyy", Locale.FRENCH);
+        int shown = 0;
+        for (int i = weights.size() - 1; i >= 0 && shown < 60; i--, shown++) {
+            final Weigh x = weights.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(ripple(bg(CARD, 12)));
+            row.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+            row.addView(tv(cap(df.format(new Date(x.d))), 15, SUB, false), new LinearLayout.LayoutParams(0, WRAP, 1f));
+            if (i > 0) {
+                double d = x.w - weights.get(i - 1).w;
+                String ds = fmtDelta(d);
+                TextView dt = tv(ds, 14, Math.abs(d) < 0.05 ? SUB : (d < 0 ? ACCENT : RED), false);
+                dt.setPadding(0, 0, dp(12), 0);
+                row.addView(dt);
+            }
+            row.addView(tv(fmtNum(x.w) + " kg", 18, TEXT, true));
+
+            row.setOnClickListener(v -> editWeigh(x));
+            row.setOnLongClickListener(v -> {
+                editWeigh(x);
+                return true;
+            });
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MATCH, WRAP);
+            p.bottomMargin = dp(8);
+            bwHistory.addView(row, p);
+        }
+        TextView hint = tv("Touche une pesée pour la corriger ou la supprimer.", 12, SUB, false);
+        hint.setPadding(0, dp(4), 0, 0);
+        bwHistory.addView(hint);
+    }
+
+    void editWeigh(Weigh x) {
+        String date = new SimpleDateFormat("EEEE d MMMM", Locale.FRENCH).format(new Date(x.d));
+        new AlertDialog.Builder(this)
+                .setTitle(cap(date) + " : " + fmtNum(x.w) + " kg")
+                .setItems(new String[]{"Corriger", "Supprimer"}, (d, which) -> {
+                    if (which == 0) {
+                        ask("Poids (kg)", fmtNum(x.w), IN_DEC, s -> {
+                            double v = parse(s);
+                            if (v > 0) { setWeigh(x.d, v); refreshWeightScreen(false); }
+                        });
+                    } else {
+                        weights.remove(x);
+                        saveWeights();
+                        refreshWeightScreen(false);
+                    }
+                })
+                .show();
+    }
+
+    static String fmt1(double w) {
+        return fmtNum(Math.round(w * 10) / 10.0);
+    }
+
+    static String fmtRate(double kgPerWeek) {
+        if (Math.abs(kgPerWeek) < 0.05) return "stable";
+        return fmtDelta(kgPerWeek) + " / semaine";
+    }
+
+    /** Graphique du poids : pesées (points gris) + moyenne 7 jours (trait vert). */
+    class WeightChart extends View {
+        List<Weigh> pts = new ArrayList<>();
+        List<Double> trs = new ArrayList<>();
+        long x0, x1;
+        int sel = -1;
+        final Paint gridP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint labelP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint rawP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint dotP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint trendP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint selP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint selTextP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Path path = new Path();
+        float l, t, r, b;
+        double y0, y1;
+
+        WeightChart() {
+            super(MainActivity.this);
+            gridP.setColor(0xFF333333);
+            gridP.setStrokeWidth(dp(1));
+            labelP.setColor(SUB);
+            labelP.setTextSize(dp(11));
+            rawP.setColor(0x88A0A0A0);
+            rawP.setStyle(Paint.Style.STROKE);
+            rawP.setStrokeWidth(dp(1.5f));
+            rawP.setStrokeJoin(Paint.Join.ROUND);
+            dotP.setColor(0xFFBDBDBD);
+            trendP.setColor(ACCENT);
+            trendP.setStyle(Paint.Style.STROKE);
+            trendP.setStrokeWidth(dp(3));
+            trendP.setStrokeJoin(Paint.Join.ROUND);
+            trendP.setStrokeCap(Paint.Cap.ROUND);
+            selP.setColor(0x99FFFFFF);
+            selP.setStrokeWidth(dp(1));
+            selTextP.setColor(TEXT);
+            selTextP.setTextSize(dp(13));
+            selTextP.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+
+        void setData(List<Weigh> p, List<Double> tr, long from, long to) {
+            pts = p;
+            trs = tr;
+            x0 = from;
+            x1 = Math.max(to, from + 86400000L);
+            sel = -1;
+            invalidate();
+        }
+
+        float xOf(long d) {
+            return l + (float) ((d - x0) / (double) (x1 - x0)) * (r - l);
+        }
+
+        float yOf(double w) {
+            return b - (float) ((w - y0) / (y1 - y0)) * (b - t);
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            l = dp(40);
+            r = getWidth() - dp(4);
+            t = dp(26);
+            b = getHeight() - dp(22);
+
+            if (pts.isEmpty()) {
+                labelP.setTextAlign(Paint.Align.CENTER);
+                labelP.setTextSize(dp(14));
+                c.drawText("Pas de pesée sur cette période", getWidth() / 2f, getHeight() / 2f, labelP);
+                labelP.setTextSize(dp(11));
+                return;
+            }
+
+            // Échelle verticale
+            double mn = Double.MAX_VALUE, mx = -Double.MAX_VALUE;
+            for (int i = 0; i < pts.size(); i++) {
+                mn = Math.min(mn, Math.min(pts.get(i).w, trs.get(i)));
+                mx = Math.max(mx, Math.max(pts.get(i).w, trs.get(i)));
+            }
+            double span = Math.max(mx - mn, 1.0);
+            double mid = (mx + mn) / 2;
+            y0 = mid - span * 0.6;
+            y1 = mid + span * 0.6;
+            double[] steps = {0.2, 0.5, 1, 2, 5, 10, 20};
+            double step = steps[steps.length - 1];
+            for (double s : steps) {
+                if ((y1 - y0) / s <= 5) { step = s; break; }
+            }
+            labelP.setTextAlign(Paint.Align.RIGHT);
+            for (double v = Math.ceil(y0 / step) * step; v <= y1; v += step) {
+                float y = yOf(v);
+                c.drawLine(l, y, r, y, gridP);
+                c.drawText(fmtNum(Math.round(v * 10) / 10.0), l - dp(6), y + dp(4), labelP);
+            }
+
+            // Dates en bas
+            long days = daysBetween(x0, x1);
+            SimpleDateFormat df = new SimpleDateFormat(days > 400 ? "MMM yy" : "d MMM", Locale.FRENCH);
+            for (int i = 0; i <= 3; i++) {
+                long d = x0 + (long) ((x1 - x0) * (i / 3.0));
+                labelP.setTextAlign(i == 0 ? Paint.Align.LEFT : i == 3 ? Paint.Align.RIGHT : Paint.Align.CENTER);
+                c.drawText(df.format(new Date(d)), xOf(d), getHeight() - dp(4), labelP);
+            }
+
+            // Pesées : trait fin gris + points
+            path.reset();
+            for (int i = 0; i < pts.size(); i++) {
+                float x = xOf(pts.get(i).d), y = yOf(pts.get(i).w);
+                if (i == 0) path.moveTo(x, y);
+                else path.lineTo(x, y);
+            }
+            c.drawPath(path, rawP);
+            if (pts.size() <= 120) {
+                float rad = pts.size() <= 40 ? dp(3) : dp(2);
+                for (Weigh p : pts) c.drawCircle(xOf(p.d), yOf(p.w), rad, dotP);
+            }
+
+            // Tendance : trait vert épais
+            path.reset();
+            for (int i = 0; i < pts.size(); i++) {
+                float x = xOf(pts.get(i).d), y = yOf(trs.get(i));
+                if (i == 0) path.moveTo(x, y);
+                else path.lineTo(x, y);
+            }
+            if (pts.size() == 1) c.drawCircle(xOf(pts.get(0).d), yOf(trs.get(0)), dp(4), dotP);
+            else c.drawPath(path, trendP);
+
+            // Jour sélectionné au doigt
+            if (sel >= 0 && sel < pts.size()) {
+                Weigh p = pts.get(sel);
+                float x = xOf(p.d);
+                c.drawLine(x, t - dp(4), x, b, selP);
+                c.drawCircle(x, yOf(p.w), dp(5), selTextP);
+                String s = cap(new SimpleDateFormat("EEE d MMM", Locale.FRENCH).format(new Date(p.d)))
+                        + " : " + fmtNum(p.w) + " kg  (moy. " + fmt1(trs.get(sel)) + ")";
+                float w = selTextP.measureText(s);
+                float tx = Math.max(dp(2), Math.min(x - w / 2, getWidth() - w - dp(2)));
+                c.drawText(s, tx, dp(16), selTextP);
+            }
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (pts.isEmpty()) return false;
+            int a = e.getActionMasked();
+            if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE) {
+                getParent().requestDisallowInterceptTouchEvent(true);
+                int best = 0;
+                float bd = Float.MAX_VALUE;
+                for (int i = 0; i < pts.size(); i++) {
+                    float dd = Math.abs(xOf(pts.get(i).d) - e.getX());
+                    if (dd < bd) { bd = dd; best = i; }
+                }
+                if (best != sel) {
+                    sel = best;
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                    invalidate();
+                }
+                return true;
+            }
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                getParent().requestDisallowInterceptTouchEvent(false);
+                return true;
+            }
+            return super.onTouchEvent(e);
+        }
     }
 
     // ===================== Utilitaires =====================
